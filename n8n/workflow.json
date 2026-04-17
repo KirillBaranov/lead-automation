@@ -1,0 +1,122 @@
+{
+  "name": "Lead Aggregation Pipeline",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lead",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "webhook-node",
+      "name": "Webhook — Form Lead",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [240, 300]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [{ "field": "minutes", "minutesInterval": 15 }]
+        }
+      },
+      "id": "schedule-node",
+      "name": "Schedule — Every 15 min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [240, 500]
+    },
+    {
+      "parameters": {
+        "url": "https://your-domain.amocrm.ru/api/v4/leads?filter[statuses][0][status_id]=142",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {}
+      },
+      "id": "amocrm-node",
+      "name": "AmoCRM — Fetch New Leads",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [480, 500]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalise leads from all sources into a single shape\nconst items = $input.all();\nconst results = [];\n\nfor (const item of items) {\n  const d = item.json;\n\n  // AmoCRM shape\n  if (d._embedded?.leads) {\n    for (const lead of d._embedded.leads) {\n      const phone = lead.custom_fields_values\n        ?.find(f => f.field_code === 'PHONE')\n        ?.values?.[0]?.value || '';\n      results.push({\n        name: lead.name || '',\n        phone,\n        email: '',\n        comment: '',\n        source: 'amocrm',\n      });\n    }\n    continue;\n  }\n\n  // Webhook / form shape (Tilda, custom)\n  results.push({\n    name: d.name || d.Name || '',\n    phone: d.phone || d.Phone || '',\n    email: d.email || d.Email || '',\n    comment: d.comment || d.Comment || '',\n    source: 'webhook',\n  });\n}\n\nreturn results.map(json => ({ json }));"
+      },
+      "id": "normalise-node",
+      "name": "Normalise Leads",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [720, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Deduplication by phone fingerprint using static set per execution.\n// For persistent dedup across runs — use a database node or Redis.\nconst seen = new Set();\nconst unique = [];\n\nfor (const item of $input.all()) {\n  const key = (item.json.phone || '').replace(/\\D/g, '');\n  if (key && seen.has(key)) continue;\n  if (key) seen.add(key);\n  unique.push(item);\n}\n\nreturn unique;"
+      },
+      "id": "dedup-node",
+      "name": "Deduplicate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [960, 400]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "=Новый лид · {{ $json.source }}\n\nИмя: {{ $json.name || '—' }}\nТелефон: {{ $json.phone || '—' }}\nEmail: {{ $json.email || '—' }}{{ $json.comment ? '\\nКомментарий: ' + $json.comment : '' }}",
+        "additionalFields": {}
+      },
+      "id": "telegram-node",
+      "name": "Telegram — Notify Admin",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [1200, 300]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": { "value": "={{ $env.GOOGLE_SPREADSHEET_ID }}", "mode": "id" },
+        "sheetName": { "value": "Leads", "mode": "name" },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "Дата": "={{ $now.toISO() }}",
+            "Имя": "={{ $json.name }}",
+            "Телефон": "={{ $json.phone }}",
+            "Email": "={{ $json.email }}",
+            "Источник": "={{ $json.source }}",
+            "Комментарий": "={{ $json.comment }}"
+          }
+        },
+        "options": {}
+      },
+      "id": "sheets-node",
+      "name": "Google Sheets — Append Row",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [1200, 500]
+    }
+  ],
+  "connections": {
+    "Webhook — Form Lead": {
+      "main": [[{ "node": "Normalise Leads", "type": "main", "index": 0 }]]
+    },
+    "Schedule — Every 15 min": {
+      "main": [[{ "node": "AmoCRM — Fetch New Leads", "type": "main", "index": 0 }]]
+    },
+    "AmoCRM — Fetch New Leads": {
+      "main": [[{ "node": "Normalise Leads", "type": "main", "index": 0 }]]
+    },
+    "Normalise Leads": {
+      "main": [[{ "node": "Deduplicate", "type": "main", "index": 0 }]]
+    },
+    "Deduplicate": {
+      "main": [[
+        { "node": "Telegram — Notify Admin", "type": "main", "index": 0 },
+        { "node": "Google Sheets — Append Row", "type": "main", "index": 0 }
+      ]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
